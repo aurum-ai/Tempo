@@ -38,11 +38,18 @@ void UTempoSensorServiceSubsystem::RegisterServices(FTempoServer& Server)
 {
 	Server.RegisterService<SensorService>(
 		SimpleRequestHandler(&SensorAsyncService::RequestGetAvailableSensors, &UTempoSensorServiceSubsystem::GetAvailableSensors),
-		StreamingRequestHandler(&SensorAsyncService::RequestStreamColorImages, &UTempoSensorServiceSubsystem::StreamColorImages),
-		StreamingRequestHandler(&SensorAsyncService::RequestStreamDepthImages, &UTempoSensorServiceSubsystem::StreamDepthImages),
-		StreamingRequestHandler(&SensorAsyncService::RequestStreamLabelImages, &UTempoSensorServiceSubsystem::StreamLabelImages),
-		StreamingRequestHandler(&SensorAsyncService::RequestStreamBoundingBoxes, &UTempoSensorServiceSubsystem::StreamBoundingBoxes),
-		StreamingRequestHandler(&SensorAsyncService::RequestStreamLidarScans, &UTempoSensorServiceSubsystem::StreamLidarScans),
+		// Measurement streams conflate: frames and scans are perishable, and a client that
+		// reads slower than the sensor rate should get the freshest measurement rather than
+		// build a stale, unbounded backlog (a stalled image client would otherwise grow
+		// server memory by the full production rate). Gaps are visible to consumers through
+		// the sequence ids in each measurement header.
+		StreamingRequestHandler(&SensorAsyncService::RequestStreamColorImages, &UTempoSensorServiceSubsystem::StreamColorImages, EStreamDeliveryPolicy::ConflateKeepLatest),
+		StreamingRequestHandler(&SensorAsyncService::RequestStreamDepthImages, &UTempoSensorServiceSubsystem::StreamDepthImages, EStreamDeliveryPolicy::ConflateKeepLatest),
+		StreamingRequestHandler(&SensorAsyncService::RequestStreamLabelImages, &UTempoSensorServiceSubsystem::StreamLabelImages, EStreamDeliveryPolicy::ConflateKeepLatest),
+		StreamingRequestHandler(&SensorAsyncService::RequestStreamBoundingBoxes, &UTempoSensorServiceSubsystem::StreamBoundingBoxes, EStreamDeliveryPolicy::ConflateKeepLatest),
+		StreamingRequestHandler(&SensorAsyncService::RequestStreamLidarScans, &UTempoSensorServiceSubsystem::StreamLidarScans, EStreamDeliveryPolicy::ConflateKeepLatest),
+		// Video stays on the reliable default: encoded chunks reference prior chunks, so a
+		// dropped one corrupts the bitstream. A too-slow client is disconnected instead.
 		StreamingRequestHandler(&SensorAsyncService::RequestStreamVideo, &UTempoSensorServiceSubsystem::StreamVideo)
 		);
 }

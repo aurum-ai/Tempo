@@ -5,10 +5,37 @@
 #include <grpcpp/grpcpp.h>
 
 #include "CoreMinimal.h"
+#include "TempoCore.h"
 #include "TempoServiceProvider.h"
 
 template <class ResponseType>
 using TResponseDelegate = TDelegate<void(const ResponseType&, grpc::Status)>;
+
+/**
+ * How a streaming RPC treats responses produced while a write to the client is still in
+ * flight. gRPC permits one outstanding write per stream, so a client that reads slower than
+ * the server produces forces a choice about the backlog. Both policies bound server memory;
+ * unbounded buffering is never an option (a stalled reader would otherwise grow the backlog
+ * by the full production rate — hundreds of MB/s for image streams — until out of memory).
+ */
+enum class EStreamDeliveryPolicy : uint8
+{
+	/**
+	 * Keep only the newest undelivered response; older ones are discarded, counted, and
+	 * reported in a throttled log. For perishable data — sensor frames, state snapshots —
+	 * where a lagging client wants the freshest value, never a stale backlog. Per-stream
+	 * memory is bounded by a single response.
+	 */
+	ConflateKeepLatest,
+
+	/**
+	 * Queue every response up to a fixed cap, then finish the stream with RESOURCE_EXHAUSTED
+	 * once the queue drains. For sequences where every message matters (encoded video
+	 * chunks, discrete events): silently dropping one would corrupt the stream, so a client
+	 * that cannot keep up is disconnected loudly and may reconnect.
+	 */
+	ReliableCapped,
+};
 
 namespace grpc
 {
@@ -27,11 +54,16 @@ struct TRequestHandler
 	typedef typename TMemFunPtrType<false, AsyncServiceType, void(grpc::ServerContext*, RequestType*, ResponderType<ResponseType>*, grpc::CompletionQueue*, grpc::ServerCompletionQueue*, void*)>::Type AcceptFuncType;
 	typedef typename TMemFunPtrType<Const, UserObjectType, void(const RequestType&, const TResponseDelegate<ResponseType>&)>::Type HandleFuncType;
 
-	TRequestHandler(AcceptFuncType AcceptFuncIn, HandleFuncType HandleFuncIn)
-		: AcceptFunc(AcceptFuncIn), HandleFunc(HandleFuncIn)
+	TRequestHandler(AcceptFuncType AcceptFuncIn, HandleFuncType HandleFuncIn,
+		EStreamDeliveryPolicy DeliveryPolicyIn = EStreamDeliveryPolicy::ReliableCapped)
+		: AcceptFunc(AcceptFuncIn), HandleFunc(HandleFuncIn), DeliveryPolicy(DeliveryPolicyIn)
 	{
 		static_assert(std::is_base_of_v<grpc::Service, AsyncServiceType>);
 	}
+
+	/** Backlog policy for streaming responders. Meaningless for simple (unary) handlers,
+	 *  whose single response never queues. */
+	EStreamDeliveryPolicy GetDeliveryPolicy() const { return DeliveryPolicy; }
 
 	void Init(AsyncServiceType* Service)
 	{
@@ -77,6 +109,7 @@ struct TRequestHandler
 private:
 	AcceptFuncType AcceptFunc;
 	HandleFuncType HandleFunc;
+	EStreamDeliveryPolicy DeliveryPolicy;
 	TDelegate<void(const RequestType&, const TResponseDelegate<ResponseType>&)> HandleDelegate;
 	TDelegate<void(grpc::ServerContext*, RequestType*, ResponderType<ResponseType>*, grpc::CompletionQueue*, grpc::ServerCompletionQueue*, void*)> AcceptDelegate;
 	FWeakObjectPtr ActiveObject;
@@ -107,17 +140,19 @@ SimpleRequestHandler(void(ServiceType::*AcceptFunc)(grpc::ServerContext*, Reques
 template <class ServiceType, class RequestType, class ResponseType, class UserObjectType>
 TStreamingRequestHandler<ServiceType, RequestType, ResponseType, UserObjectType, false>
 StreamingRequestHandler(void(ServiceType::*AcceptFunc)(grpc::ServerContext*, RequestType*, grpc::ServerAsyncWriter<ResponseType>*, grpc::CompletionQueue*, grpc::ServerCompletionQueue*, void*),
-	void(UserObjectType::*HandleFunc)(const RequestType&, const TResponseDelegate<ResponseType>&))
+	void(UserObjectType::*HandleFunc)(const RequestType&, const TResponseDelegate<ResponseType>&),
+	EStreamDeliveryPolicy DeliveryPolicy = EStreamDeliveryPolicy::ReliableCapped)
 {
-	return TStreamingRequestHandler<ServiceType, RequestType, ResponseType, UserObjectType, false>(AcceptFunc, HandleFunc);
+	return TStreamingRequestHandler<ServiceType, RequestType, ResponseType, UserObjectType, false>(AcceptFunc, HandleFunc, DeliveryPolicy);
 }
 
 template <class ServiceType, class RequestType, class ResponseType, class UserObjectType>
 TStreamingRequestHandler<ServiceType, RequestType, ResponseType, UserObjectType, true>
 StreamingRequestHandler(void(ServiceType::*AcceptFunc)(grpc::ServerContext*, RequestType*, grpc::ServerAsyncWriter<ResponseType>*, grpc::CompletionQueue*, grpc::ServerCompletionQueue*, void*),
-	void(UserObjectType::*HandleFunc)(const RequestType&, const TResponseDelegate<ResponseType>&) const)
+	void(UserObjectType::*HandleFunc)(const RequestType&, const TResponseDelegate<ResponseType>&) const,
+	EStreamDeliveryPolicy DeliveryPolicy = EStreamDeliveryPolicy::ReliableCapped)
 {
-	return TStreamingRequestHandler<ServiceType, RequestType, ResponseType, UserObjectType, true>(AcceptFunc, HandleFunc);
+	return TStreamingRequestHandler<ServiceType, RequestType, ResponseType, UserObjectType, true>(AcceptFunc, HandleFunc, DeliveryPolicy);
 }
 
 /**
@@ -238,10 +273,12 @@ class TRequestManager<TStreamingRequestHandler<ServiceType, RequestType, Respons
 public:
 	virtual bool HasUnflushedWork() const override
 	{
-		// Either a write/finish is in flight, or we have responses queued behind the in-flight write.
+		// Either a write/finish is in flight, or we have responses waiting behind the
+		// in-flight write (in the reliable queue or the conflation slot).
 		return Base::State == FRequestManager::EState::RESPONDING
 			|| Base::State == FRequestManager::EState::FINISHING
-			|| !ResponseQueue.IsEmpty();
+			|| !ResponseQueue.IsEmpty()
+			|| PendingResponse.IsSet();
 	}
 
 	virtual void HandleAndRespond() override
@@ -261,7 +298,7 @@ public:
 				}
 				else
 				{
-					ResponseQueue.Enqueue(TPair<ResponseType, grpc::Status>(Response, Result));
+					EnqueuePending(Response, Result);
 				}
 			});
 			Base::State = FRequestManager::EState::HANDLING;
@@ -269,12 +306,30 @@ public:
 			return;
 		}
 
-		// A write just completed. If more responses are queued, write the next one.
-		// Otherwise ask the user handler for more.
+		// A write just completed. Deliver whatever is waiting — the conflation slot holds at
+		// most the newest response, the reliable queue holds an ordered backlog — otherwise
+		// ask the user handler for more. An overflowed reliable stream finishes (loudly)
+		// only after its queued responses have all been delivered.
 		TPair<ResponseType, grpc::Status> ResponseItem;
-		if (ResponseQueue.Dequeue(ResponseItem))
+		if (PendingResponse.IsSet())
 		{
+			ResponseItem = MoveTemp(PendingResponse.GetValue());
+			PendingResponse.Reset();
 			Respond(ResponseItem.Key, ResponseItem.Value);
+		}
+		else if (ResponseQueue.Dequeue(ResponseItem))
+		{
+			--QueuedResponses;
+			Respond(ResponseItem.Key, ResponseItem.Value);
+		}
+		else if (bReliableOverflowed)
+		{
+			Base::State = FRequestManager::EState::FINISHING;
+			Base::Responder.Finish(
+				grpc::Status(
+					grpc::RESOURCE_EXHAUSTED,
+					"Client read too slowly for a reliable stream; delivered backlog then disconnected."),
+				&(Base::Tag));
 		}
 		else
 		{
@@ -301,7 +356,80 @@ public:
 		Base::Responder.Write(Response, &(Base::Tag));
 	}
 
+	/**
+	 * Accepts a response produced while a write is already in flight, applying the handler's
+	 * delivery policy so the backlog stays bounded. Runs on the same thread as the
+	 * completion-queue pump (handlers respond from the game thread and FTempoServer ticks on
+	 * the game thread), so slot and counter updates need no synchronization — the same
+	 * assumption the pre-policy queue relied on.
+	 */
+	void EnqueuePending(const ResponseType& Response, grpc::Status Result)
+	{
+		if (Base::Handler->GetDeliveryPolicy() == EStreamDeliveryPolicy::ConflateKeepLatest)
+		{
+			if (PendingResponse.IsSet())
+			{
+				++DroppedResponses;
+				const double Now = FPlatformTime::Seconds();
+				// One line per throttle window, not per drop: a lagging image consumer drops
+				// tens of responses per second, and the count carries the magnitude.
+				if (Now - LastDropLogSeconds > 5.0)
+				{
+					UE_LOG(LogTempoCore, Warning,
+						TEXT("%s stream client is reading slower than the server produces; "
+							 "%llu stale responses dropped so far (newest kept)."),
+						*Base::ServiceName.ToString(), DroppedResponses);
+					LastDropLogSeconds = Now;
+				}
+			}
+			PendingResponse.Emplace(Response, Result);
+			return;
+		}
+
+		if (bReliableOverflowed)
+		{
+			// The stream is already condemned; the backlog drains and then finishes.
+			return;
+		}
+		if (QueuedResponses >= MaxReliableQueuedResponses)
+		{
+			bReliableOverflowed = true;
+			UE_LOG(LogTempoCore, Error,
+				TEXT("%s reliable stream exceeded %d queued responses; the stream will be "
+					 "ended with RESOURCE_EXHAUSTED after the backlog drains. The client "
+					 "must read faster or reconnect."),
+				*Base::ServiceName.ToString(), MaxReliableQueuedResponses);
+			return;
+		}
+		ResponseQueue.Enqueue(TPair<ResponseType, grpc::Status>(Response, Result));
+		++QueuedResponses;
+	}
+
+	/** Cap on the reliable backlog. Sized for chunked payloads (encoded video, events — tens
+	 *  of KB each, so a few MB worst case); full-frame payloads belong on ConflateKeepLatest,
+	 *  where the bound is a single response. */
+	static constexpr int32 MaxReliableQueuedResponses = 256;
+
+	/** Ordered backlog for ReliableCapped streams; depth tracked in QueuedResponses because
+	 *  TQueue cannot count. Unused under ConflateKeepLatest. */
 	TQueue<TPair<ResponseType, grpc::Status>> ResponseQueue;
+
+	/** Newest undelivered response for ConflateKeepLatest streams; replacing it is the drop.
+	 *  Unused under ReliableCapped. */
+	TOptional<TPair<ResponseType, grpc::Status>> PendingResponse;
+
+	/** Number of responses currently in ResponseQueue. */
+	int32 QueuedResponses = 0;
+
+	/** Set once a ReliableCapped stream overflows: no further responses are accepted, and the
+	 *  stream finishes with RESOURCE_EXHAUSTED after the queue drains. */
+	bool bReliableOverflowed = false;
+
+	/** Total responses dropped by conflation over the stream's life, for the throttled log. */
+	uint64 DroppedResponses = 0;
+
+	/** Wall-clock seconds of the last drop log, so sustained lag logs once per window. */
+	double LastDropLogSeconds = 0.0;
 };
 
 /**

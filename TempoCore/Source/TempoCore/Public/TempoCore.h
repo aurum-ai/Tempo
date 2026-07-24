@@ -5,7 +5,9 @@
 #include "CoreMinimal.h"
 #include "Modules/ModuleManager.h"
 
-DECLARE_LOG_CATEGORY_EXTERN(LogTempoCore, Log, All);
+// Exported so templates in public headers (TempoServer.h) can log from any module that
+// instantiates them.
+TEMPOCORE_API DECLARE_LOG_CATEGORY_EXTERN(LogTempoCore, Log, All);
 
 class FTempoServer;
 

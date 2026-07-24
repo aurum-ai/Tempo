@@ -64,12 +64,16 @@ namespace
 void UTempoWorldStateServiceSubsystem::RegisterServices(FTempoServer& Server)
 {
 	Server.RegisterService<WorldStateService>(
+		// Overlap events stay on the reliable default: each event is a discrete occurrence a
+		// client must not silently miss; a too-slow client is disconnected instead.
 		StreamingRequestHandler(&WorldStateAsyncService::RequestStreamOverlapEvents, &UTempoWorldStateServiceSubsystem::StreamOverlapEvents),
 		SimpleRequestHandler(&WorldStateAsyncService::RequestGetCurrentActorState, &UTempoWorldStateServiceSubsystem::GetCurrentActorState),
-		StreamingRequestHandler(&WorldStateAsyncService::RequestStreamActorState, &UTempoWorldStateServiceSubsystem::StreamActorState),
+		// State streams conflate: a state snapshot supersedes every older one, so a lagging
+		// client should get the freshest state rather than a stale, unbounded backlog.
+		StreamingRequestHandler(&WorldStateAsyncService::RequestStreamActorState, &UTempoWorldStateServiceSubsystem::StreamActorState, EStreamDeliveryPolicy::ConflateKeepLatest),
 		SimpleRequestHandler(&WorldStateAsyncService::RequestGetCurrentActorStatesNear, &UTempoWorldStateServiceSubsystem::GetCurrentActorStatesNear),
 		SimpleRequestHandler(&WorldStateAsyncService::RequestGetCurrentActorStatesNearPosition, &UTempoWorldStateServiceSubsystem::GetCurrentActorStatesNearPosition),
-		StreamingRequestHandler(&WorldStateAsyncService::RequestStreamActorStatesNear, &UTempoWorldStateServiceSubsystem::StreamActorStatesNear),
+		StreamingRequestHandler(&WorldStateAsyncService::RequestStreamActorStatesNear, &UTempoWorldStateServiceSubsystem::StreamActorStatesNear, EStreamDeliveryPolicy::ConflateKeepLatest),
 		SimpleRequestHandler(&WorldStateAsyncService::RequestRaycast, &UTempoWorldStateServiceSubsystem::Raycast)
 	);
 }
