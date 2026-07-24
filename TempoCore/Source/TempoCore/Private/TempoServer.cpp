@@ -307,6 +307,44 @@ void FTempoServer::TickInternal()
 			}
 		}
 	}
+
+	// Reap streams whose write the client has not consumed for this long. Each unconsumed
+	// write pins its serialized response — frame-sized for sensor streams — and a client that
+	// abandons streams without closing them (or reads one frame and stops) accumulates pinned
+	// responses without bound until its whole connection dies. Cancelling completes the
+	// pending operation with ok=false, tearing the manager down through the normal event path;
+	// a merely-slow live client can reconnect. FixedStep is exempt: its tick blocks until all
+	// writes flush, so a stale write there is the sim intentionally waiting, not a dead client.
+	constexpr double StaleWriteTimeoutSeconds = 30.0;
+	constexpr double StaleSweepPeriodSeconds = 5.0;
+	const double Now = FPlatformTime::Seconds();
+	if (TimeMode != ETimeMode::FixedStep && Now - LastStaleSweepSeconds > StaleSweepPeriodSeconds)
+	{
+		LastStaleSweepSeconds = Now;
+		int32 NumWritesInFlight = 0;
+		int32 NumReaped = 0;
+		for (const auto& Elem : RequestManagers)
+		{
+			const double Since = Elem.Value->GetRespondingSince();
+			if (Since <= 0.0)
+			{
+				continue;
+			}
+			++NumWritesInFlight;
+			if (Now - Since > StaleWriteTimeoutSeconds)
+			{
+				++NumReaped;
+				Elem.Value->TryCancel();
+			}
+		}
+		if (NumReaped > 0)
+		{
+			UE_LOG(LogTempoCore, Warning,
+				TEXT("TempoServer: cancelled %d streams with writes unconsumed for over %.0f s "
+					 "(%d writes in flight across %d managers)."),
+				NumReaped, StaleWriteTimeoutSeconds, NumWritesInFlight, RequestManagers.Num());
+		}
+	}
 }
 
 void FTempoServer::HandleEventForTag(int32 Tag, bool bOk)

@@ -13,6 +13,8 @@
 #include "SceneTypes.h"
 #include "ShowFlags.h"
 
+#include <atomic>
+
 #include "TempoCamera.generated.h"
 
 // Texture filter applied by the distortion post-process material when sampling the perspective
@@ -307,6 +309,20 @@ protected:
 	virtual void RenderCapture() override;
 
 	TFuture<void> DecodeAndRespond(TSharedPtr<FTextureRead> TextureRead);
+
+	/** Number of DecodeAndRespond tasks currently running. Read on the game thread to gate new
+	 *  launches; each task decrements it as it finishes. A task still in flight when the next
+	 *  read completes means decoding lags capture, and launching regardless queues tasks
+	 *  without bound — each owning a full image read. Shared with the tasks so a task finishing
+	 *  after this component is gone decrements safely. */
+	TSharedPtr<std::atomic<int32>, ESPMode::ThreadSafe> NumInFlightDecodes =
+		MakeShared<std::atomic<int32>, ESPMode::ThreadSafe>(0);
+
+	/** Completed reads dropped because decoding was still in flight, for the throttled log. */
+	uint64 DroppedReads = 0;
+
+	/** Wall-clock seconds of the last dropped-read log, so sustained lag logs once per window. */
+	double LastDropLogSeconds = 0.0;
 
 	// Begin UTempoTiledSceneCaptureComponent tile interface
 	virtual void SyncTiles() override;

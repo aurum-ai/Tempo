@@ -69,23 +69,43 @@ TOptional<TFuture<void>> UTempoLidar::SendMeasurements()
 
 	if (TextureReadQueue.NextReadComplete())
 	{
-		TSharedPtr<FTextureRead> TextureRead = TextureReadQueue.DequeueIfReadComplete();
-		const FName ReadType = TextureRead->GetType();
-		if (ReadType == TEXT("LidarShared"))
+		if (NumInFlightDecodes->load(std::memory_order_acquire) > 0)
 		{
-			auto* SharedRead = static_cast<TLidarSharedTextureRead<FLidarPixel>*>(TextureRead.Get());
-			TArray<TUniquePtr<FTextureRead>> SliceReads = SharedRead->SplitIntoSlices();
-			Future = DecodeAndRespond(MoveTemp(SliceReads), /*bWithColor=*/false);
+			// Decoding lags capture. Launching anyway queues tasks without bound, each owning
+			// a full scan read, so shed this frame instead — the same policy the capture side
+			// applies when reads lag. Requests stay pending and are answered by the next read
+			// that finds the decoder free, so clients degrade to the decoder's real rate.
+			TextureReadQueue.DequeueIfReadComplete();
+			++DroppedReads;
+			const double Now = FPlatformTime::Seconds();
+			if (Now - LastDropLogSeconds > 5.0)
+			{
+				UE_LOG(LogTempoSensors, Warning,
+					TEXT("%s: decoding lags capture; %llu completed reads dropped so far (latest wins)."),
+					*GetName(), DroppedReads);
+				LastDropLogSeconds = Now;
+			}
 		}
 		else
 		{
-			check(ReadType == TEXT("LidarColorShared"));
-			auto* SharedRead = static_cast<TLidarSharedTextureRead<FLidarPixelWithColor>*>(TextureRead.Get());
-			TArray<TUniquePtr<FTextureRead>> SliceReads = SharedRead->SplitIntoSlices();
-			Future = DecodeAndRespond(MoveTemp(SliceReads), /*bWithColor=*/true);
-		}
+			TSharedPtr<FTextureRead> TextureRead = TextureReadQueue.DequeueIfReadComplete();
+			const FName ReadType = TextureRead->GetType();
+			if (ReadType == TEXT("LidarShared"))
+			{
+				auto* SharedRead = static_cast<TLidarSharedTextureRead<FLidarPixel>*>(TextureRead.Get());
+				TArray<TUniquePtr<FTextureRead>> SliceReads = SharedRead->SplitIntoSlices();
+				Future = DecodeAndRespond(MoveTemp(SliceReads), /*bWithColor=*/false);
+			}
+			else
+			{
+				check(ReadType == TEXT("LidarColorShared"));
+				auto* SharedRead = static_cast<TLidarSharedTextureRead<FLidarPixelWithColor>*>(TextureRead.Get());
+				TArray<TUniquePtr<FTextureRead>> SliceReads = SharedRead->SplitIntoSlices();
+				Future = DecodeAndRespond(MoveTemp(SliceReads), /*bWithColor=*/true);
+			}
 
-		PendingRequests.Empty();
+			PendingRequests.Empty();
+		}
 	}
 
 	// Toggle color mode based on client intent. Use the pre-drain snapshot OR'd with any new
@@ -693,14 +713,18 @@ TFuture<void> UTempoLidar::DecodeAndRespond(TArray<TUniquePtr<FTextureRead>> Tex
 {
 	const double TransmissionTime = GetWorld()->GetTimeSeconds();
 
+	NumInFlightDecodes->fetch_add(1, std::memory_order_acq_rel);
 	TFuture<void> Future = Async(EAsyncExecution::TaskGraph, [
 		this,
 		TextureReads = MoveTemp(TextureReads),
 		Requests = PendingRequests,
 		TransmissionTimeCpy = TransmissionTime,
-		bWithColor
+		bWithColor,
+		InFlight = NumInFlightDecodes
 		]
 	{
+		// Balance the fetch_add at launch even if a respond path throws or early-returns.
+		ON_SCOPE_EXIT { InFlight->fetch_sub(1, std::memory_order_acq_rel); };
 		TRACE_CPUPROFILER_EVENT_SCOPE(TempoLidarDecodeAndRespond);
 
 		TArray<TempoSensors::LidarScanSegment> Segments;

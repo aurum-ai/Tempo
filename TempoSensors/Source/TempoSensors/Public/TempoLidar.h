@@ -10,6 +10,9 @@
 #include "Engine/Scene.h"
 #include "SceneTypes.h"
 #include "TempoServer.h"
+
+#include <atomic>
+
 #include "TempoLidar.generated.h"
 
 // 8-byte pixel format (PF_A16B16G16R16, four uint16 channels in memory order R, G, B, A):
@@ -247,6 +250,20 @@ protected:
 	virtual void RenderCapture() override;
 
 	TFuture<void> DecodeAndRespond(TArray<TUniquePtr<FTextureRead>> TextureReads, bool bWithColor);
+
+	/** Number of DecodeAndRespond tasks currently running. Read on the game thread to gate new
+	 *  launches; each task decrements it as it finishes. A task still in flight when the next
+	 *  read completes means decoding lags capture, and launching regardless queues tasks
+	 *  without bound — each owning a full scan read. Shared with the tasks so a task finishing
+	 *  after this component is gone decrements safely. */
+	TSharedPtr<std::atomic<int32>, ESPMode::ThreadSafe> NumInFlightDecodes =
+		MakeShared<std::atomic<int32>, ESPMode::ThreadSafe>(0);
+
+	/** Completed reads dropped because decoding was still in flight, for the throttled log. */
+	uint64 DroppedReads = 0;
+
+	/** Wall-clock seconds of the last dropped-read log, so sustained lag logs once per window. */
+	double LastDropLogSeconds = 0.0;
 
 	// Initialize the shared packed render target and ring of staging textures. Also assigns each
 	// active tile its SliceDestOffsetX and the packed dimensions. Format depends on bColorEnabled.

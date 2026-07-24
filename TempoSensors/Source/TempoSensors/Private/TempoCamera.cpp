@@ -399,19 +399,39 @@ TOptional<TFuture<void>> UTempoCamera::SendMeasurements()
 
 	if (TextureReadQueue.NextReadComplete())
 	{
-		TSharedPtr<FTextureRead> TextureRead = TextureReadQueue.DequeueIfReadComplete();
-		const bool bReadHasDepth = TextureRead->GetType() == TEXT("WithDepth");
-		Future = DecodeAndRespond(MoveTemp(TextureRead));
-
-		PendingColorImageRequests.Empty();
-		PendingLabelImageRequests.Empty();
-		PendingBoundingBoxesRequests.Empty();
-		// A NoDepth read that completes while bDepthEnabled has since flipped to true (or vice
-		// versa) cannot satisfy depth requests. Key off the read's type rather than the current
-		// bDepthEnabled so stale requests aren't dropped across a toggle boundary.
-		if (bReadHasDepth)
+		if (NumInFlightDecodes->load(std::memory_order_acquire) > 0)
 		{
-			PendingDepthImageRequests.Empty();
+			// Decoding lags capture. Launching anyway queues tasks without bound, each owning
+			// a full image read, so shed this frame instead — the same policy the capture side
+			// applies when reads lag. Requests stay pending and are answered by the next read
+			// that finds the decoder free, so clients degrade to the decoder's real rate.
+			TextureReadQueue.DequeueIfReadComplete();
+			++DroppedReads;
+			const double Now = FPlatformTime::Seconds();
+			if (Now - LastDropLogSeconds > 5.0)
+			{
+				UE_LOG(LogTempoSensors, Warning,
+					TEXT("%s: decoding lags capture; %llu completed reads dropped so far (latest wins)."),
+					*GetName(), DroppedReads);
+				LastDropLogSeconds = Now;
+			}
+		}
+		else
+		{
+			TSharedPtr<FTextureRead> TextureRead = TextureReadQueue.DequeueIfReadComplete();
+			const bool bReadHasDepth = TextureRead->GetType() == TEXT("WithDepth");
+			Future = DecodeAndRespond(MoveTemp(TextureRead));
+
+			PendingColorImageRequests.Empty();
+			PendingLabelImageRequests.Empty();
+			PendingBoundingBoxesRequests.Empty();
+			// A NoDepth read that completes while bDepthEnabled has since flipped to true (or vice
+			// versa) cannot satisfy depth requests. Key off the read's type rather than the current
+			// bDepthEnabled so stale requests aren't dropped across a toggle boundary.
+			if (bReadHasDepth)
+			{
+				PendingDepthImageRequests.Empty();
+			}
 		}
 	}
 
@@ -613,15 +633,19 @@ TFuture<void> UTempoCamera::DecodeAndRespond(TSharedPtr<FTextureRead> TextureRea
 {
 	const double TransmissionTime = GetWorld()->GetTimeSeconds();
 
+	NumInFlightDecodes->fetch_add(1, std::memory_order_acq_rel);
 	TFuture<void> Future = Async(EAsyncExecution::TaskGraph, [
 		TextureRead = MoveTemp(TextureRead),
 		ColorImageRequests = PendingColorImageRequests,
 		LabelImageRequests = PendingLabelImageRequests,
 		DepthImageRequests = PendingDepthImageRequests,
 		BoundingBoxRequests = PendingBoundingBoxesRequests,
-		TransmissionTimeCpy = TransmissionTime
+		TransmissionTimeCpy = TransmissionTime,
+		InFlight = NumInFlightDecodes
 	]
 	{
+		// Balance the fetch_add at launch even if a respond path throws or early-returns.
+		ON_SCOPE_EXIT { InFlight->fetch_sub(1, std::memory_order_acq_rel); };
 		TRACE_CPUPROFILER_EVENT_SCOPE(TempoCameraDecodeAndRespond);
 
 		if (TextureRead->GetType() == TEXT("WithDepth"))

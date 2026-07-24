@@ -165,6 +165,17 @@ struct FRequestManager : TSharedFromThis<FRequestManager>
 	enum EState { UNINITIALIZED, REQUESTED, HANDLING, RESPONDING, FINISHING };
 	virtual EState GetState() const = 0;
 	virtual bool HasUnflushedWork() const = 0;
+
+	/** Wall-clock seconds (FPlatformTime) when the current in-flight write began, or 0 when no
+	 *  write is in flight / the manager type never reports it. Lets the server reap streams
+	 *  whose client stopped consuming: an unconsumed write pins its serialized response —
+	 *  frame-sized for sensor streams — until the client reads or disconnects. */
+	virtual double GetRespondingSince() const { return 0.0; }
+
+	/** Requests cancellation of this request's gRPC context. The pending operation completes
+	 *  with ok=false on the completion queue, which tears the manager down through the normal
+	 *  event path — safe to call at any point in the request lifecycle. */
+	virtual void TryCancel() = 0;
 	virtual void Init(grpc::ServerCompletionQueue* CompletionQueue) = 0;
 	virtual void HandleAndRespond() = 0;
 	virtual FRequestManager* Duplicate(int32 NewTag) const = 0;
@@ -217,6 +228,11 @@ public:
 	virtual const FWeakObjectPtr& GetActiveObject() const override
 	{
 		return Handler->GetActiveObject();
+	}
+
+	virtual void TryCancel() override
+	{
+		Context.TryCancel();
 	}
 
 protected:
@@ -343,6 +359,11 @@ public:
 		return new TRequestManager(NewTag, Base::ServiceName, Base::Service, Base::Handler);
 	}
 
+	virtual double GetRespondingSince() const override
+	{
+		return Base::State == FRequestManager::EState::RESPONDING ? RespondingSince : 0.0;
+	}
+
 	void Respond(const ResponseType& Response, grpc::Status Result)
 	{
 		if (!Result.ok())
@@ -353,8 +374,12 @@ public:
 			return;
 		}
 		Base::State = FRequestManager::EState::RESPONDING;
+		RespondingSince = FPlatformTime::Seconds();
 		Base::Responder.Write(Response, &(Base::Tag));
 	}
+
+	/** Wall-clock seconds when the current write began; see FRequestManager::GetRespondingSince. */
+	double RespondingSince = 0.0;
 
 	/**
 	 * Accepts a response produced while a write is already in flight, applying the handler's
@@ -545,6 +570,10 @@ protected:
 
 	int32 TagAllocator = 0;
 	TMap<int32, TSharedPtr<FRequestManager>> RequestManagers;
+
+	/** Wall-clock seconds of the last stale-stream sweep; the sweep runs every few seconds
+	 *  from the tick rather than every tick. */
+	double LastStaleSweepSeconds = 0.0;
 	TMap<FName, TUniquePtr<grpc::Service>> Services;
 
 	TUniquePtr<grpc::Server> Server;
